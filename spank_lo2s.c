@@ -185,7 +185,7 @@ static int _lo2s_event_cb(int val, const char *optarg, int remote) {
 }
 
 // callback executed when the lo2s-event option is set
-static int _lo2s_event_rate = 10;
+static int _lo2s_event_rate = 0;
 static int _lo2s_event_rate_cb(int val, const char *optarg, int remote) {
     _lo2s_event_rate = atoi(optarg);
     return 0;
