@@ -36,6 +36,7 @@
 #include <stdint.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <sys/prctl.h>
 #include <stdbool.h>
 
 #include "lo2s_args.h"
@@ -287,6 +288,30 @@ struct spank_option all_spank_options[] = {
     SPANK_OPTIONS_TABLE_END
 };
 
+// pid of the lo2s child, only touched by the daemon and its signal handler
+static volatile sig_atomic_t _lo2s_child_pid = 0;
+
+// forward termination signals to lo2s, so the daemon can stay its parent and
+// report how it exited
+static void _lo2s_forward_signal(int sig) {
+    pid_t pid = (pid_t)_lo2s_child_pid;
+    if (pid > 0) {
+        int saved_errno = errno;
+        kill(pid, sig);
+        errno = saved_errno;
+    }
+}
+
+static const char *_lo2s_timestamp(char *buf, size_t len) {
+    time_t now = time(NULL);
+    struct tm tmv;
+    localtime_r(&now, &tmv);
+    if (strftime(buf, len, "%Y-%m-%dT%H:%M:%S", &tmv) == 0) {
+        snprintf(buf, len, "?");
+    }
+    return buf;
+}
+
 static int lo2d_daemon(int job_id, char pipe_path_read[1024]) {
 
     OPEN_LOG(LO2D_DEBUG_PATH, job_id, 0, 0, -1);
@@ -452,6 +477,13 @@ static int lo2d_daemon(int job_id, char pipe_path_read[1024]) {
     fclose(cgroup_procs_file);
     LOG("lo2d_daemon: Moved daemon into sibling cgroup %s\n", lo2s_cgroup_path);
 
+    // distinguish the supervisor from slurmd in ps
+    prctl(PR_SET_NAME, "spank_lo2s", 0, 0, 0);
+    // process group leader, so that a signal to -pid reaches lo2s as well
+    if (setpgid(0, 0) != 0) {
+        LOG("lo2d_daemon: setpgid failed (errno=%d)\n", errno);
+    }
+
 
 #ifdef GDB
     // stdout/stderr already go to LO2S_STDOUT_LOG_PATH (see slurm_spank_job_prolog)
@@ -469,14 +501,59 @@ static int lo2d_daemon(int job_id, char pipe_path_read[1024]) {
 #endif // ifdef GDB
 
     // record the exact invocation in the lo2s log before handing over
+    char ts_start[32];
+    dprintf(STDERR_FILENO, "lo2d_daemon: starting lo2s at %s\n",
+            _lo2s_timestamp(ts_start, sizeof(ts_start)));
     for (int i = 0; i < argc; i++) {
         dprintf(STDERR_FILENO, "argv[%d] = %s\n", i, argv[i]);
     }
 
-    int result = execv(_lo2s_cfg_path, argv);
-    (void) result; // surpress warning, if logging is disabled
-    // we will not get here, if execve fails
-    LOG("lo2d_daemon: Failed to start lo2s daemon: %d\n", result);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = _lo2s_forward_signal;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGHUP, &sa, NULL);
+
+    // Stay the parent of lo2s instead of exec'ing it: we then know whether it
+    // exited, crashed or is still alive, and can report that in its log. The
+    // daemon stays in the lo2s_daemon cgroup, so the epilog still finds us.
+    pid_t lo2s_child = fork();
+    if (lo2s_child == 0) {
+        execv(_lo2s_cfg_path, argv);
+        dprintf(STDERR_FILENO, "lo2d_daemon: execv(%s) failed: %s\n", _lo2s_cfg_path, strerror(errno));
+        _exit(127);
+    }
+    if (lo2s_child < 0) {
+        dprintf(STDERR_FILENO, "lo2d_daemon: fork failed: %s\n", strerror(errno));
+        LOG("lo2d_daemon: fork failed (errno=%d)\n", errno);
+        CLOSE_LOG();
+        return -1;
+    }
+    _lo2s_child_pid = (sig_atomic_t)lo2s_child;
+    dprintf(STDERR_FILENO, "lo2d_daemon: lo2s running as pid %d\n", (int)lo2s_child);
+
+    int status = 0;
+    pid_t waiter;
+    while ((waiter = waitpid(lo2s_child, &status, 0)) < 0 && errno == EINTR) {
+        // keep waiting, a forwarded signal may have interrupted us
+    }
+
+    char ts[32];
+    if (waiter < 0) {
+        dprintf(STDERR_FILENO, "lo2d_daemon: waitpid failed: %s\n", strerror(errno));
+    } else if (WIFEXITED(status)) {
+        dprintf(STDERR_FILENO, "lo2d_daemon: lo2s exited with status %d at %s\n",
+                WEXITSTATUS(status), _lo2s_timestamp(ts, sizeof(ts)));
+    } else if (WIFSIGNALED(status)) {
+        dprintf(STDERR_FILENO, "lo2d_daemon: lo2s terminated by signal %d (%s) at %s\n",
+                WTERMSIG(status), strsignal(WTERMSIG(status)), _lo2s_timestamp(ts, sizeof(ts)));
+    }
+    fflush(NULL);
+    _lo2s_child_pid = 0;
+
+    LOG("lo2d_daemon: lo2s finished, status=%d\n", status);
     CLOSE_LOG();
     return 0;
 }
@@ -842,7 +919,10 @@ int slurm_spank_init_post_opt(spank_t sp, int ac, char **av) {
 
     // Parent process: Write the lo2s options to the pipe
     // we will write "--verbose -A --cgroup %s -o $_lo2s_path/$jid/$hostname" to the pipe and ignore _lo2s_args
-    snprintf(buffer, sizeof(buffer), "-q -A --dwarf full --cgroup %s -o %s/%d/%s", cgroup_path, _lo2s_trace_path, jid, hostname);
+    // no -q: lo2s output goes to LO2S_STDOUT_LOG_PATH, and its info messages
+    // ("Using trace directory: ...") are exactly what is needed to debug a
+    // missing trace
+    snprintf(buffer, sizeof(buffer), "-A --dwarf full --cgroup %s -o %s/%d/%s", cgroup_path, _lo2s_trace_path, jid, hostname);
 
     if (strlen(_lo2s_event) > 0) {
         snprintf(buffer + strlen(buffer), sizeof(buffer) - strlen(buffer), " -e %s", _lo2s_event);
@@ -974,6 +1054,12 @@ int cleanup(spank_t sp, char * exit_function) {
                         lo2s_pid, _lo2s_cfg_shutdown_timeout_ms);
             if (kill(lo2s_pid, SIGKILL) != 0) {
                 LOG("%s: failed to send SIGKILL to lo2s daemon PID %d\n", exit_function, lo2s_pid);
+            }
+            // the daemon is the process group leader, so this also takes down
+            // a lo2s that ignored the forwarded SIGINT
+            if (kill(-lo2s_pid, SIGKILL) != 0) {
+                LOG("%s: failed to send SIGKILL to process group %d (errno=%d)\n",
+                    exit_function, lo2s_pid, errno);
             }
         }
     } else {
