@@ -13,6 +13,7 @@ This project contains a Slurm SPANK plugin that starts and manages the `lo2s` pr
   - `--lo2s-metrics`
   - `--lo2s-metrics-frequency`
   - `--lo2s-standard-metrics`
+  - `--lo2s-io`
 - starts a background daemon during the job prolog
 - writes the runtime arguments to a FIFO in `/tmp`
 - finds the Slurm job cgroup and moves the daemon into it

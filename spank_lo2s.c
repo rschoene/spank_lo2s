@@ -260,14 +260,14 @@ struct spank_option all_spank_options[] = {
     {
         // set lo2s metrics
         "lo2s-standard-metrics",
-        "",
+        NULL,
         "enables standard metrics for the lo2s monitoring process",
         0, 0, _lo2s_standard_metrics_cb
     },
     {
         // set lo2s metrics
         "lo2s-io",
-        "",
+        NULL,
         "enables IO-monitoring for the lo2s monitoring process",
         0, 0, _lo2s_io_cb
     },
