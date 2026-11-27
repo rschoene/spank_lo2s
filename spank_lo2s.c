@@ -312,6 +312,31 @@ static const char *_lo2s_timestamp(char *buf, size_t len) {
     return buf;
 }
 
+// read a NUL-terminated string from the child's address space; the daemon runs
+// as root, so /proc/<pid>/mem is accessible even though the job user cannot
+// read it
+static void _lo2s_read_string(pid_t pid, unsigned long addr, char *buf, size_t len) {
+    buf[0] = '\0';
+    if (addr < 0x1000 || addr > 0x7fffffffffffUL || len < 2) {
+        return;
+    }
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/mem", (int)pid);
+    int fd = open(path, O_RDONLY);
+    if (fd == -1) {
+        snprintf(buf, len, "(unreadable, errno=%d)", errno);
+        return;
+    }
+    ssize_t n = pread(fd, buf, len - 1, (off_t)addr);
+    if (n <= 0) {
+        snprintf(buf, len, "(unreadable, errno=%d)", errno);
+    } else {
+        buf[n] = '\0';
+        buf[strcspn(buf, "\n")] = '\0';
+    }
+    close(fd);
+}
+
 // diagnostic heartbeat: what is lo2s doing while we wait for it?
 static void _lo2s_log_proc_state(pid_t pid) {
     char path[64];
@@ -378,6 +403,28 @@ static void _lo2s_log_proc_state(pid_t pid) {
     dprintf(STDERR_FILENO,
             "lo2d_daemon: heartbeat: syscall=%s capeff=%s seccomp=%s nonewprivs=%s\n",
             syscall, cap_eff, seccomp, no_new_privs);
+
+    // name the file of a blocking open/openat/stat, so a hung filesystem can be
+    // identified without root on the node
+    long nr = -1;
+    unsigned long a1 = 0, a2 = 0;
+    if (sscanf(syscall, "%ld %lx %lx", &nr, &a1, &a2) >= 2) {
+        unsigned long path_addr = 0;
+        if (nr == 257) {        // openat(dirfd, path, flags, mode)
+            path_addr = a2;
+        } else if (nr == 2) {   // open(path, flags, mode)
+            path_addr = a1;
+        } else if (nr == 262) { // newfstatat(dirfd, path, statbuf, flags)
+            path_addr = a2;
+        } else if (nr == 4) {   // stat(path, statbuf)
+            path_addr = a1;
+        }
+        if (path_addr) {
+            char target[512];
+            _lo2s_read_string(pid, path_addr, target, sizeof(target));
+            dprintf(STDERR_FILENO, "lo2d_daemon: heartbeat: syscall path = \"%s\"\n", target);
+        }
+    }
 }
 
 // kernel stack of the main thread; only readable as root, which the daemon is
