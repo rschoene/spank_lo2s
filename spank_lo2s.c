@@ -319,6 +319,9 @@ static void _lo2s_log_proc_state(pid_t pid) {
     char state[32] = "?";
     char threads[32] = "?";
     char rss[32] = "?";
+    char cap_eff[32] = "?";
+    char seccomp[32] = "?";
+    char no_new_privs[8] = "?";
 
     snprintf(path, sizeof(path), "/proc/%d/status", (int)pid);
     FILE *f = fopen(path, "r");
@@ -330,6 +333,9 @@ static void _lo2s_log_proc_state(pid_t pid) {
         sscanf(line, "State: %31[^\n]", state);
         sscanf(line, "Threads: %31[^\n]", threads);
         sscanf(line, "VmRSS: %31[^\n]", rss);
+        sscanf(line, "CapEff: %31[^\n]", cap_eff);
+        sscanf(line, "Seccomp: %31[^\n]", seccomp);
+        sscanf(line, "NoNewPrivs: %7[^\n]", no_new_privs);
     }
     fclose(f);
 
@@ -353,9 +359,44 @@ static void _lo2s_log_proc_state(pid_t pid) {
         fclose(f);
     }
 
+    char syscall[256] = "?";
+    snprintf(path, sizeof(path), "/proc/%d/syscall", (int)pid);
+    f = fopen(path, "r");
+    if (f) {
+        if (!fgets(syscall, sizeof(syscall), f)) {
+            snprintf(syscall, sizeof(syscall), "?");
+        }
+        fclose(f);
+        syscall[strcspn(syscall, "\n")] = '\0';
+    } else {
+        snprintf(syscall, sizeof(syscall), "(unreadable, errno=%d)", errno);
+    }
+
     dprintf(STDERR_FILENO,
             "lo2d_daemon: heartbeat: pid=%d state=%s threads=%s rss=%s wchan=%s cpu=%.2fs\n",
             (int)pid, state, threads, rss, wchan, (double)runtime_ns / 1e9);
+    dprintf(STDERR_FILENO,
+            "lo2d_daemon: heartbeat: syscall=%s capeff=%s seccomp=%s nonewprivs=%s\n",
+            syscall, cap_eff, seccomp, no_new_privs);
+}
+
+// kernel stack of the main thread; only readable as root, which the daemon is
+static void _lo2s_log_kernel_stack(pid_t pid) {
+    char path[64];
+    char line[256];
+    snprintf(path, sizeof(path), "/proc/%d/stack", (int)pid);
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        dprintf(STDERR_FILENO, "lo2d_daemon: heartbeat: kernel stack unavailable (errno=%d)\n", errno);
+        return;
+    }
+    dprintf(STDERR_FILENO, "lo2d_daemon: heartbeat: kernel stack of pid %d:\n", (int)pid);
+    int lines = 0;
+    while (lines < 8 && fgets(line, sizeof(line), f)) {
+        dprintf(STDERR_FILENO, "  %s", line);
+        lines++;
+    }
+    fclose(f);
 }
 
 static void _lo2s_log_fds(pid_t pid) {
@@ -664,6 +705,9 @@ static int lo2d_daemon(int job_id, char pipe_path_read[1024]) {
         waited++;
         if (waited % 30 == 0) {
             _lo2s_log_proc_state(lo2s_child);
+        }
+        if (waited == 30 || waited % 300 == 0) {
+            _lo2s_log_kernel_stack(lo2s_child);
         }
         if (waited == 10 || waited % 300 == 0) {
             _lo2s_log_fds(lo2s_child);
