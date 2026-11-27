@@ -426,6 +426,47 @@ static int lo2d_daemon(int job_id, char pipe_path_read[1024]) {
         LOG("lo2d_daemon: argv[%d] = %s\n", i, argv[i]);
     }
 
+    // Put the lo2s log next to the trace: node-local /tmp does not survive the
+    // job (private tmpfs or cleanup), which made the log vanish exactly when it
+    // was needed. Fall back to /tmp if the trace directory is not writable.
+    char lo2s_log_path[4096] = {0};
+    for (int i = 0; i + 1 < argc; i++) {
+        if (strcmp(argv[i], "-o") == 0) {
+            if (snprintf(lo2s_log_path, sizeof(lo2s_log_path), "%s/lo2s.log", argv[i + 1]) >=
+                (int)sizeof(lo2s_log_path)) {
+                lo2s_log_path[0] = '\0';
+            }
+            break;
+        }
+    }
+    if (lo2s_log_path[0] == '\0') {
+        snprintf(lo2s_log_path, sizeof(lo2s_log_path), LO2S_STDOUT_LOG_PATH, job_id);
+    }
+    int lo2s_out = open(lo2s_log_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0666);
+    if (lo2s_out != -1) {
+        // unfiltered by umask: the log is meant to be readable/writable by all
+        if (fchmod(lo2s_out, 0666) != 0) { /* best effort */ }
+        char trace_dir[4096];
+        snprintf(trace_dir, sizeof(trace_dir), "%s", lo2s_log_path);
+        char *slash = strrchr(trace_dir, '/');
+        if (slash) {
+            *slash = '\0';
+            struct stat st;
+            if (stat(trace_dir, &st) == 0) {
+                int chown_rc = chown(lo2s_log_path, st.st_uid, st.st_gid);
+                (void)chown_rc;
+            }
+        }
+    } else {
+        lo2s_out = open("/dev/null", O_WRONLY);
+    }
+    if (lo2s_out != -1) {
+        dup2(lo2s_out, STDOUT_FILENO);
+        dup2(lo2s_out, STDERR_FILENO);
+        if (lo2s_out > 2) close(lo2s_out);
+    }
+    LOG("lo2d_daemon: lo2s log is %s\n", lo2s_log_path);
+
     // Find the job cgroup and create a lo2s_daemon sub-cgroup inside it.
     // This way lo2s shares the job's resource allocation (cpuset, memory)
     // and is killed when the job ends. The SPANK epilog sends SIGINT for
@@ -668,29 +709,15 @@ int slurm_spank_job_prolog(spank_t sp, int ac, char **av) {
     // now that we have the pipe file, we can start the lo2s daemon in the background and pass the pipe file path to it
     int intermediate_child = fork();
     if (intermediate_child == 0) {
-        // stdin from /dev/null so nothing blocks; stdout/stderr to a per-job
-        // file, because lo2s runs with -q and its errors would be lost
-        // otherwise. Not inheriting the parent's descriptors also avoids hangs.
-        int devnull = open("/dev/null", O_RDONLY);
+        // Redirect stdin/stdout/stderr to /dev/null otherwise this will hang.
+        // The lo2s log is opened later by the daemon, once the output path from
+        // the job options is known (see lo2d_daemon()).
+        int devnull = open("/dev/null", O_RDWR);
         if (devnull != -1) {
             dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
             if (devnull > 2) close(devnull);
-        }
-        char lo2s_stdout_path[1024];
-        snprintf(lo2s_stdout_path, sizeof(lo2s_stdout_path), LO2S_STDOUT_LOG_PATH, jid);
-        int lo2s_out = open(lo2s_stdout_path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
-        if (lo2s_out != -1) {
-            // unfiltered by umask: the log is meant to be readable/writable by all
-            if (fchmod(lo2s_out, 0666) != 0) { /* best effort */ }
-            int chown_rc = chown(lo2s_stdout_path, uid, gid); // best effort, keeps ownership sane
-            (void)chown_rc;
-        } else {
-            lo2s_out = open("/dev/null", O_WRONLY);
-        }
-        if (lo2s_out != -1) {
-            dup2(lo2s_out, STDOUT_FILENO);
-            dup2(lo2s_out, STDERR_FILENO);
-            if (lo2s_out > 2) close(lo2s_out);
         }
         int max_fd = sysconf(_SC_OPEN_MAX);
         for (int fd = 3; fd < max_fd; fd++)
