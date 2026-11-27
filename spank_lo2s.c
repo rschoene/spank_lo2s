@@ -112,6 +112,10 @@ static int _lo2s_cfg_shutdown_timeout_ms = LO2S_SHUTDOWN_TIMEOUT_MS;
     char buffer_rnsorgvnproopn[1024]; \
     snprintf(buffer_rnsorgvnproopn, sizeof(buffer_rnsorgvnproopn), PATH, JOB, STEP, CONTEXT); \
     log_file = fopen(buffer_rnsorgvnproopn, "w"); \
+    if (log_file) { \
+        /* unfiltered by umask: the logs are meant to be readable/writable by all */ \
+        if (fchmod(fileno(log_file), 0666) != 0) { /* best effort */ } \
+    } \
     if (!log_file) { \
         return RET_ERROR; \
     }
@@ -597,9 +601,11 @@ int slurm_spank_job_prolog(spank_t sp, int ac, char **av) {
         }
         char lo2s_stdout_path[1024];
         snprintf(lo2s_stdout_path, sizeof(lo2s_stdout_path), LO2S_STDOUT_LOG_PATH, jid);
-        int lo2s_out = open(lo2s_stdout_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        int lo2s_out = open(lo2s_stdout_path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
         if (lo2s_out != -1) {
-            int chown_rc = chown(lo2s_stdout_path, uid, gid); // best effort, lets the user read it
+            // unfiltered by umask: the log is meant to be readable/writable by all
+            if (fchmod(lo2s_out, 0666) != 0) { /* best effort */ }
+            int chown_rc = chown(lo2s_stdout_path, uid, gid); // best effort, keeps ownership sane
             (void)chown_rc;
         } else {
             lo2s_out = open("/dev/null", O_WRONLY);
