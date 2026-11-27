@@ -6,7 +6,7 @@ CFLAGS  += -shared -fPIC
 CFLAGS  += -I/usr/include/slurm -I.
 
 TARGET   = spank_lo2s.so
-SRC      = spank_lo2s.c
+SRC      = spank_lo2s.c spank_lo2s_debug.c
 
 # Optional: path to the lo2s binary, e.g.
 #   make LO2S_BINARY_PATH=/opt/lo2s/bin/lo2s

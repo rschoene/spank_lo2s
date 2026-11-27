@@ -24,6 +24,8 @@ This project contains a Slurm SPANK plugin that starts and manages the `lo2s` pr
 ## Project files
 
 - `spank_lo2s.c` — the SPANK plugin implementation
+- `spank_lo2s_debug.c`/`.h` — diagnostics for `make debug` (heartbeat, open fds,
+  kernel stack, blocking syscall); compiled out of release builds
 - `Makefile` — build rules for the plugin
 - `slurm/` — local Slurm headers used for compilation
 
@@ -193,7 +195,9 @@ The plugin then starts `lo2s` with the generated cgroup and output path when the
   stripped.
 - The plugin currently uses compile-time constants rather than a runtime config file.
 - It makes assumptions about cgroup discovery and path layouts that may not match all systems.
-- Debug logging is enabled only when `make debug` is used.
+- Debug logging is enabled only when `make debug` is used; the same build also
+  adds the heartbeat diagnostics from `spank_lo2s_debug.c` (state, open fds,
+  kernel stack and blocking syscall of lo2s) to its log.
 - If the `lo2s` binary is missing, the plugin logs and exits gracefully without failing the entire job.
 - The code attempts to recursively `chown` the generated output tree to the job user after the job finishes.
 

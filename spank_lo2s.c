@@ -40,6 +40,7 @@
 #include <stdbool.h>
 
 #include "lo2s_args.h"
+#include "spank_lo2s_debug.h"
 
 // RLIMIT
 #ifdef GDB
@@ -312,166 +313,6 @@ static const char *_lo2s_timestamp(char *buf, size_t len) {
     return buf;
 }
 
-// read a NUL-terminated string from the child's address space; the daemon runs
-// as root, so /proc/<pid>/mem is accessible even though the job user cannot
-// read it
-static void _lo2s_read_string(pid_t pid, unsigned long addr, char *buf, size_t len) {
-    buf[0] = '\0';
-    if (addr < 0x1000 || addr > 0x7fffffffffffUL || len < 2) {
-        return;
-    }
-    char path[64];
-    snprintf(path, sizeof(path), "/proc/%d/mem", (int)pid);
-    int fd = open(path, O_RDONLY);
-    if (fd == -1) {
-        snprintf(buf, len, "(unreadable, errno=%d)", errno);
-        return;
-    }
-    ssize_t n = pread(fd, buf, len - 1, (off_t)addr);
-    if (n <= 0) {
-        snprintf(buf, len, "(unreadable, errno=%d)", errno);
-    } else {
-        buf[n] = '\0';
-        buf[strcspn(buf, "\n")] = '\0';
-    }
-    close(fd);
-}
-
-// diagnostic heartbeat: what is lo2s doing while we wait for it?
-static void _lo2s_log_proc_state(pid_t pid) {
-    char path[64];
-    char line[256];
-    char state[32] = "?";
-    char threads[32] = "?";
-    char rss[32] = "?";
-    char cap_eff[32] = "?";
-    char seccomp[32] = "?";
-    char no_new_privs[8] = "?";
-
-    snprintf(path, sizeof(path), "/proc/%d/status", (int)pid);
-    FILE *f = fopen(path, "r");
-    if (!f) {
-        dprintf(STDERR_FILENO, "lo2d_daemon: heartbeat: lo2s pid %d is gone\n", (int)pid);
-        return;
-    }
-    while (fgets(line, sizeof(line), f)) {
-        sscanf(line, "State: %31[^\n]", state);
-        sscanf(line, "Threads: %31[^\n]", threads);
-        sscanf(line, "VmRSS: %31[^\n]", rss);
-        sscanf(line, "CapEff: %31[^\n]", cap_eff);
-        sscanf(line, "Seccomp: %31[^\n]", seccomp);
-        sscanf(line, "NoNewPrivs: %7[^\n]", no_new_privs);
-    }
-    fclose(f);
-
-    char wchan[128] = "?";
-    snprintf(path, sizeof(path), "/proc/%d/wchan", (int)pid);
-    f = fopen(path, "r");
-    if (f) {
-        if (!fgets(wchan, sizeof(wchan), f)) {
-            snprintf(wchan, sizeof(wchan), "?");
-        }
-        fclose(f);
-    }
-
-    unsigned long long runtime_ns = 0, waittime_ns = 0;
-    snprintf(path, sizeof(path), "/proc/%d/schedstat", (int)pid);
-    f = fopen(path, "r");
-    if (f) {
-        if (fscanf(f, "%llu %llu", &runtime_ns, &waittime_ns) != 2) {
-            runtime_ns = waittime_ns = 0;
-        }
-        fclose(f);
-    }
-
-    char syscall[256] = "?";
-    snprintf(path, sizeof(path), "/proc/%d/syscall", (int)pid);
-    f = fopen(path, "r");
-    if (f) {
-        if (!fgets(syscall, sizeof(syscall), f)) {
-            snprintf(syscall, sizeof(syscall), "?");
-        }
-        fclose(f);
-        syscall[strcspn(syscall, "\n")] = '\0';
-    } else {
-        snprintf(syscall, sizeof(syscall), "(unreadable, errno=%d)", errno);
-    }
-
-    dprintf(STDERR_FILENO,
-            "lo2d_daemon: heartbeat: pid=%d state=%s threads=%s rss=%s wchan=%s cpu=%.2fs\n",
-            (int)pid, state, threads, rss, wchan, (double)runtime_ns / 1e9);
-    dprintf(STDERR_FILENO,
-            "lo2d_daemon: heartbeat: syscall=%s capeff=%s seccomp=%s nonewprivs=%s\n",
-            syscall, cap_eff, seccomp, no_new_privs);
-
-    // name the file of a blocking open/openat/stat, so a hung filesystem can be
-    // identified without root on the node
-    long nr = -1;
-    unsigned long a1 = 0, a2 = 0;
-    if (sscanf(syscall, "%ld %lx %lx", &nr, &a1, &a2) >= 2) {
-        unsigned long path_addr = 0;
-        if (nr == 257) {        // openat(dirfd, path, flags, mode)
-            path_addr = a2;
-        } else if (nr == 2) {   // open(path, flags, mode)
-            path_addr = a1;
-        } else if (nr == 262) { // newfstatat(dirfd, path, statbuf, flags)
-            path_addr = a2;
-        } else if (nr == 4) {   // stat(path, statbuf)
-            path_addr = a1;
-        }
-        if (path_addr) {
-            char target[512];
-            _lo2s_read_string(pid, path_addr, target, sizeof(target));
-            dprintf(STDERR_FILENO, "lo2d_daemon: heartbeat: syscall path = \"%s\"\n", target);
-        }
-    }
-}
-
-// kernel stack of the main thread; only readable as root, which the daemon is
-static void _lo2s_log_kernel_stack(pid_t pid) {
-    char path[64];
-    char line[256];
-    snprintf(path, sizeof(path), "/proc/%d/stack", (int)pid);
-    FILE *f = fopen(path, "r");
-    if (!f) {
-        dprintf(STDERR_FILENO, "lo2d_daemon: heartbeat: kernel stack unavailable (errno=%d)\n", errno);
-        return;
-    }
-    dprintf(STDERR_FILENO, "lo2d_daemon: heartbeat: kernel stack of pid %d:\n", (int)pid);
-    int lines = 0;
-    while (lines < 8 && fgets(line, sizeof(line), f)) {
-        dprintf(STDERR_FILENO, "  %s", line);
-        lines++;
-    }
-    fclose(f);
-}
-
-static void _lo2s_log_fds(pid_t pid) {
-    char dir[64];
-    snprintf(dir, sizeof(dir), "/proc/%d/fd", (int)pid);
-    DIR *d = opendir(dir);
-    if (!d) {
-        return;
-    }
-    dprintf(STDERR_FILENO, "lo2d_daemon: open file descriptors of lo2s:\n");
-    struct dirent *e;
-    while ((e = readdir(d)) != NULL) {
-        if (e->d_name[0] == '.') {
-            continue;
-        }
-        char link[4096];
-        char target[4096];
-        snprintf(link, sizeof(link), "%s/%s", dir, e->d_name);
-        ssize_t n = readlink(link, target, sizeof(target) - 1);
-        if (n <= 0) {
-            continue;
-        }
-        target[n] = '\0';
-        dprintf(STDERR_FILENO, "  fd %s -> %s\n", e->d_name, target);
-    }
-    closedir(d);
-}
-
 static int lo2d_daemon(int job_id, char pipe_path_read[1024]) {
 
     OPEN_LOG(LO2D_DEBUG_PATH, job_id, 0, 0, -1);
@@ -701,14 +542,6 @@ static int lo2d_daemon(int job_id, char pipe_path_read[1024]) {
     }
 #endif // ifdef GDB
 
-    // record the exact invocation in the lo2s log before handing over
-    char ts_start[32];
-    dprintf(STDERR_FILENO, "lo2d_daemon: starting lo2s at %s\n",
-            _lo2s_timestamp(ts_start, sizeof(ts_start)));
-    for (int i = 0; i < argc; i++) {
-        dprintf(STDERR_FILENO, "argv[%d] = %s\n", i, argv[i]);
-    }
-
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = _lo2s_forward_signal;
@@ -733,10 +566,10 @@ static int lo2d_daemon(int job_id, char pipe_path_read[1024]) {
         return -1;
     }
     _lo2s_child_pid = (sig_atomic_t)lo2s_child;
-    dprintf(STDERR_FILENO, "lo2d_daemon: lo2s running as pid %d\n", (int)lo2s_child);
+    spank_lo2s_debug_log_start(lo2s_child, argc, argv);
 
-    // Do not wait blindly: report what lo2s is doing while it runs, so a stuck
-    // or silent lo2s can be diagnosed from its log.
+    // Do not wait blindly, so debug builds can report what lo2s is doing while
+    // it runs; in release builds this is a 1s poll loop.
     int status = 0;
     pid_t waiter;
     int waited = 0;
@@ -750,15 +583,7 @@ static int lo2d_daemon(int job_id, char pipe_path_read[1024]) {
         }
         usleep(1000 * 1000);
         waited++;
-        if (waited % 30 == 0) {
-            _lo2s_log_proc_state(lo2s_child);
-        }
-        if (waited == 30 || waited % 300 == 0) {
-            _lo2s_log_kernel_stack(lo2s_child);
-        }
-        if (waited == 10 || waited % 300 == 0) {
-            _lo2s_log_fds(lo2s_child);
-        }
+        spank_lo2s_debug_log_state(lo2s_child, waited);
     }
 
     char ts[32];
