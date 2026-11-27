@@ -180,6 +180,10 @@ The plugin then starts `lo2s` with the generated cgroup and output path when the
 
 ## Operational notes
 
+- The plugin creates the per-job output directory `<path>/<jobid>/<hostname>` before
+  starting lo2s, because OTF2 only creates the final archive directory itself and
+  fails when the parent directories are missing. Trailing slashes in `--lo2s` are
+  stripped.
 - The plugin currently uses compile-time constants rather than a runtime config file.
 - It makes assumptions about cgroup discovery and path layouts that may not match all systems.
 - Debug logging is enabled only when `make debug` is used.

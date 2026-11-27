@@ -172,6 +172,11 @@ static int _lo2s_path_cb(int val, const char *optarg, int remote) {
     if (snprintf(_lo2s_trace_path, sizeof(_lo2s_trace_path), "%s", optarg) < 0) {
         return -1;
     }
+    // strip trailing slashes, otherwise the lo2s argument gets "//<jid>"
+    size_t len = strlen(_lo2s_trace_path);
+    while (len > 1 && _lo2s_trace_path[len - 1] == '/') {
+        _lo2s_trace_path[--len] = '\0';
+    }
     return 0;
 }
 
@@ -477,6 +482,29 @@ static int lo2d_daemon(int job_id, char pipe_path_read[1024]) {
     return 0;
 }
 
+// create all missing directories of path (like mkdir -p)
+static int mkdir_p(const char *path, mode_t mode) {
+    char tmp[4096];
+    if (snprintf(tmp, sizeof(tmp), "%s", path) >= (int)sizeof(tmp)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p != '/') {
+            continue;
+        }
+        *p = '\0';
+        if (mkdir(tmp, mode) != 0 && errno != EEXIST) {
+            return -1;
+        }
+        *p = '/';
+    }
+    if (mkdir(tmp, mode) != 0 && errno != EEXIST) {
+        return -1;
+    }
+    return 0;
+}
+
 int slurm_spank_init(spank_t sp, int ac, char **av) {
     struct spank_option* o = &all_spank_options[0];
     while (o->name) {
@@ -766,6 +794,37 @@ int slurm_spank_init_post_opt(spank_t sp, int ac, char **av) {
 
     LOG( "hostname: %s\n", hostname);
 
+    // OTF2 only creates the final archive directory itself, not the per-job
+    // output tree, so create "$path/$jid/$hostname" here (we run as root) and
+    // hand it to the job user.
+    char job_dir[4096];
+    char out_dir[4096];
+    int n = snprintf(job_dir, sizeof(job_dir), "%s/%d", _lo2s_trace_path, jid);
+    if (n < 0 || n >= (int)sizeof(job_dir) ||
+        (n = snprintf(out_dir, sizeof(out_dir), "%s/%s", job_dir, hostname)) < 0 ||
+        n >= (int)sizeof(out_dir)) {
+        LOG("SPANK plugin lo2s: output path for job %d is too long\n", jid);
+        slurm_error("spank_lo2s: output path for job %d is too long, disabling lo2s", jid);
+        fprintf(pipe_file, "CANCEL\n");
+        fclose(pipe_file);
+        CLOSE_LOG();
+        return ESPANK_SUCCESS;
+    }
+    if (mkdir_p(out_dir, 0755) != 0) {
+        LOG("SPANK plugin lo2s: cannot create output dir %s (errno=%d)\n", out_dir, errno);
+        slurm_error("spank_lo2s: cannot create lo2s output dir %s (%s), disabling lo2s", out_dir, strerror(errno));
+        fprintf(pipe_file, "CANCEL\n");
+        fclose(pipe_file);
+        CLOSE_LOG();
+        return ESPANK_SUCCESS;
+    }
+    if (chown(job_dir, uid, gid) != 0) {
+        LOG("SPANK plugin lo2s: chown of %s to %d:%d failed (errno=%d)\n", job_dir, uid, gid, errno);
+    }
+    if (chown(out_dir, uid, gid) != 0) {
+        LOG("SPANK plugin lo2s: chown of %s to %d:%d failed (errno=%d)\n", out_dir, uid, gid, errno);
+    }
+
     // Parent process: Write the lo2s options to the pipe
     // we will write "--verbose -A --cgroup %s -o $_lo2s_path/$jid/$hostname" to the pipe and ignore _lo2s_args
     snprintf(buffer, sizeof(buffer), "-q -A --dwarf full --cgroup %s -o %s/%d/%s", cgroup_path, _lo2s_trace_path, jid, hostname);
@@ -952,8 +1011,9 @@ int cleanup(spank_t sp, char * exit_function) {
     }
 
 
-    // Clean up the lo2s_daemon sub-cgroup. We never touch the job cgroup
-    // itself — that's managed by Slurm's cgroup plugin.
+    // Clean up the lo2s_daemon sub-cgroup. Slurm's own rmdir of job_<id> fails
+    // with EBUSY while this child exists, so the (now empty) job cgroup is
+    // dropped below as well; otherwise empty job_<id> directories accumulate.
     char cgroup_path[3072] = {0};
     char cmd[4096];
     snprintf(cmd, sizeof(cmd), "/usr/bin/find %s -name 'job_%d' | head -n 1", _lo2s_cfg_cgroup_folder, jid);
@@ -967,10 +1027,28 @@ int cleanup(spank_t sp, char * exit_function) {
     if (cgroup_path[0]) {
         char lo2s_cgroup_path[3072 + 16];
         snprintf(lo2s_cgroup_path, sizeof(lo2s_cgroup_path), "%s/lo2s_daemon", cgroup_path);
-        if (rmdir(lo2s_cgroup_path) == 0) {
+
+        // lo2s may still be exiting after SIGINT/SIGKILL, retry briefly
+        int rc = -1;
+        for (int i = 0; i < 20; i++) {
+            rc = rmdir(lo2s_cgroup_path);
+            if (rc == 0 || errno != EBUSY) {
+                break;
+            }
+            usleep(100 * 1000);
+        }
+        if (rc == 0) {
             LOG("%s: Removed cgroup %s\n", exit_function, lo2s_cgroup_path);
         } else {
             LOG("%s: Cgroup %s not present or not empty (errno=%d)\n", exit_function, lo2s_cgroup_path, errno);
+        }
+
+        // Fails harmlessly if Slurm still owns/uses the cgroup or removed it
+        // already; succeeds at the extern step exit, i.e. after Slurm gave up.
+        if (rmdir(cgroup_path) == 0) {
+            LOG("%s: Removed empty job cgroup %s\n", exit_function, cgroup_path);
+        } else {
+            LOG("%s: Job cgroup %s not removed (errno=%d)\n", exit_function, cgroup_path, errno);
         }
     } else {
         LOG("%s: cgroup for job %d not found, skipping cgroup cleanup\n", exit_function, jid);
