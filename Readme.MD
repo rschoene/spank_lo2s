@@ -180,6 +180,9 @@ The plugin then starts `lo2s` with the generated cgroup and output path when the
 
 ## Operational notes
 
+- The stdout/stderr of lo2s itself is written to `/tmp/spank_lo2s_lo2s_<jobid>.log`
+  on the compute node (lo2s runs with `-q`, so this file is the only place its
+  warnings/errors show up).
 - The plugin creates the per-job output directory `<path>/<jobid>/<hostname>` before
   starting lo2s, because OTF2 only creates the final archive directory itself and
   fails when the parent directories are missing. Trailing slashes in `--lo2s` are

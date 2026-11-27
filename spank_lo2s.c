@@ -70,6 +70,10 @@ static char _lo2s_cfg_cgroup_folder[2048] = CGROUP_FOLDER;
 static char _lo2s_cfg_comm_path_template[2048] = "/tmp/spank_lo2s_%d";
 static char _lo2s_cfg_pid_path_template[2048] = "/tmp/spank_lo2s_%d_pid";
 static char _lo2s_cfg_output_path_template[2048] = "/tmp/spank_lo2s_%d_path";
+// stdout/stderr of the lo2s process itself (it runs with -q), one file per job
+#ifndef LO2S_STDOUT_LOG_PATH
+#define LO2S_STDOUT_LOG_PATH "/tmp/spank_lo2s_lo2s_%d.log"
+#endif
 
 #ifndef LO2S_SHUTDOWN_TIMEOUT_MS
 #define LO2S_SHUTDOWN_TIMEOUT_MS 60000
@@ -446,22 +450,7 @@ static int lo2d_daemon(int job_id, char pipe_path_read[1024]) {
 
 
 #ifdef GDB
-    // set stdout and err to /tmp/lo2s_daemon_<jobid>.log
-    char log_path[1024];
-    snprintf(log_path, sizeof(log_path), "/tmp/lo2s_%d.log", job_id);
-    FILE *lo2s_out = fopen(log_path, "w");
-    if (!lo2s_out) {
-        LOG("lo2d_daemon: Failed to open log file %s\n", log_path);
-        CLOSE_LOG();
-        return -1;
-    }
-    dup2(fileno(lo2s_out), STDOUT_FILENO);
-    dup2(fileno(lo2s_out), STDERR_FILENO);
-    // print every argument to stderr, so that we can see what is passed to lo2s
-    for (int i = 0; i < argc; i++) {
-        fprintf(stderr, "lo2d_daemon: argv[%d] = %s\n", i, argv[i]);
-    }
-    LOG("lo2d_daemon: Redirected stdout and stderr to %s\n", log_path);
+    // stdout/stderr already go to LO2S_STDOUT_LOG_PATH (see slurm_spank_job_prolog)
     // core dump in /tmp, so that we can debug it later
     chdir("/tmp");
     // no gdb needed, set RLIMIT_CORE to unlimited, so that we can get a core dump if lo2s crashes
@@ -474,6 +463,12 @@ static int lo2d_daemon(int job_id, char pipe_path_read[1024]) {
         return -1;
     }
 #endif // ifdef GDB
+
+    // record the exact invocation in the lo2s log before handing over
+    for (int i = 0; i < argc; i++) {
+        dprintf(STDERR_FILENO, "argv[%d] = %s\n", i, argv[i]);
+    }
+
     int result = execv(_lo2s_cfg_path, argv);
     (void) result; // surpress warning, if logging is disabled
     // we will not get here, if execve fails
@@ -592,13 +587,27 @@ int slurm_spank_job_prolog(spank_t sp, int ac, char **av) {
     // now that we have the pipe file, we can start the lo2s daemon in the background and pass the pipe file path to it
     int intermediate_child = fork();
     if (intermediate_child == 0) {
-        // Redirect stdin/stdout/stderr to /dev/null otherwise this will hang :(
-        int devnull = open("/dev/null", O_RDWR);
+        // stdin from /dev/null so nothing blocks; stdout/stderr to a per-job
+        // file, because lo2s runs with -q and its errors would be lost
+        // otherwise. Not inheriting the parent's descriptors also avoids hangs.
+        int devnull = open("/dev/null", O_RDONLY);
         if (devnull != -1) {
             dup2(devnull, STDIN_FILENO);
-            dup2(devnull, STDOUT_FILENO);
-            dup2(devnull, STDERR_FILENO);
             if (devnull > 2) close(devnull);
+        }
+        char lo2s_stdout_path[1024];
+        snprintf(lo2s_stdout_path, sizeof(lo2s_stdout_path), LO2S_STDOUT_LOG_PATH, jid);
+        int lo2s_out = open(lo2s_stdout_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (lo2s_out != -1) {
+            int chown_rc = chown(lo2s_stdout_path, uid, gid); // best effort, lets the user read it
+            (void)chown_rc;
+        } else {
+            lo2s_out = open("/dev/null", O_WRONLY);
+        }
+        if (lo2s_out != -1) {
+            dup2(lo2s_out, STDOUT_FILENO);
+            dup2(lo2s_out, STDERR_FILENO);
+            if (lo2s_out > 2) close(lo2s_out);
         }
         int max_fd = sysconf(_SC_OPEN_MAX);
         for (int fd = 3; fd < max_fd; fd++)
