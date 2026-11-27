@@ -312,6 +312,78 @@ static const char *_lo2s_timestamp(char *buf, size_t len) {
     return buf;
 }
 
+// diagnostic heartbeat: what is lo2s doing while we wait for it?
+static void _lo2s_log_proc_state(pid_t pid) {
+    char path[64];
+    char line[256];
+    char state[32] = "?";
+    char threads[32] = "?";
+    char rss[32] = "?";
+
+    snprintf(path, sizeof(path), "/proc/%d/status", (int)pid);
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        dprintf(STDERR_FILENO, "lo2d_daemon: heartbeat: lo2s pid %d is gone\n", (int)pid);
+        return;
+    }
+    while (fgets(line, sizeof(line), f)) {
+        sscanf(line, "State: %31[^\n]", state);
+        sscanf(line, "Threads: %31[^\n]", threads);
+        sscanf(line, "VmRSS: %31[^\n]", rss);
+    }
+    fclose(f);
+
+    char wchan[128] = "?";
+    snprintf(path, sizeof(path), "/proc/%d/wchan", (int)pid);
+    f = fopen(path, "r");
+    if (f) {
+        if (!fgets(wchan, sizeof(wchan), f)) {
+            snprintf(wchan, sizeof(wchan), "?");
+        }
+        fclose(f);
+    }
+
+    unsigned long long runtime_ns = 0, waittime_ns = 0;
+    snprintf(path, sizeof(path), "/proc/%d/schedstat", (int)pid);
+    f = fopen(path, "r");
+    if (f) {
+        if (fscanf(f, "%llu %llu", &runtime_ns, &waittime_ns) != 2) {
+            runtime_ns = waittime_ns = 0;
+        }
+        fclose(f);
+    }
+
+    dprintf(STDERR_FILENO,
+            "lo2d_daemon: heartbeat: pid=%d state=%s threads=%s rss=%s wchan=%s cpu=%.2fs\n",
+            (int)pid, state, threads, rss, wchan, (double)runtime_ns / 1e9);
+}
+
+static void _lo2s_log_fds(pid_t pid) {
+    char dir[64];
+    snprintf(dir, sizeof(dir), "/proc/%d/fd", (int)pid);
+    DIR *d = opendir(dir);
+    if (!d) {
+        return;
+    }
+    dprintf(STDERR_FILENO, "lo2d_daemon: open file descriptors of lo2s:\n");
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') {
+            continue;
+        }
+        char link[4096];
+        char target[4096];
+        snprintf(link, sizeof(link), "%s/%s", dir, e->d_name);
+        ssize_t n = readlink(link, target, sizeof(target) - 1);
+        if (n <= 0) {
+            continue;
+        }
+        target[n] = '\0';
+        dprintf(STDERR_FILENO, "  fd %s -> %s\n", e->d_name, target);
+    }
+    closedir(d);
+}
+
 static int lo2d_daemon(int job_id, char pipe_path_read[1024]) {
 
     OPEN_LOG(LO2D_DEBUG_PATH, job_id, 0, 0, -1);
@@ -575,10 +647,27 @@ static int lo2d_daemon(int job_id, char pipe_path_read[1024]) {
     _lo2s_child_pid = (sig_atomic_t)lo2s_child;
     dprintf(STDERR_FILENO, "lo2d_daemon: lo2s running as pid %d\n", (int)lo2s_child);
 
+    // Do not wait blindly: report what lo2s is doing while it runs, so a stuck
+    // or silent lo2s can be diagnosed from its log.
     int status = 0;
     pid_t waiter;
-    while ((waiter = waitpid(lo2s_child, &status, 0)) < 0 && errno == EINTR) {
-        // keep waiting, a forwarded signal may have interrupted us
+    int waited = 0;
+    for (;;) {
+        waiter = waitpid(lo2s_child, &status, WNOHANG);
+        if (waiter != 0) {
+            if (waiter < 0 && errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        usleep(1000 * 1000);
+        waited++;
+        if (waited % 30 == 0) {
+            _lo2s_log_proc_state(lo2s_child);
+        }
+        if (waited == 10 || waited % 300 == 0) {
+            _lo2s_log_fds(lo2s_child);
+        }
     }
 
     char ts[32];
