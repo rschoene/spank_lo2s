@@ -31,7 +31,9 @@
  *   -c <val>              at most once, value: positive integer
  *   -E <val>              zero or more, value: non-empty string
  *   --metric-frequency <val>  at most once, value: positive integer
- *   --standard-metrics  at most once, no value
+ *   --standard-metrics    at most once, no value
+ *   --posix-io            at most once, no value
+ *   -g                    at most once, no value
  *
  * Any other flag, duplicate (where not allowed), missing value, or
  * non-integer where integer is expected causes rejection.
@@ -153,6 +155,10 @@ static int lo2s_args_validate(const char *const args[], int argc, lo2s_args_erro
             i++;
 
         } else if (strcmp(flag, "--posix-io") == 0) {
+            if (seen_io++) { *err = LO2S_ARGS_DUPLICATE; return -1; }
+            i++;
+
+        } else if (strcmp(flag, "-g") == 0) {
             if (seen_io++) { *err = LO2S_ARGS_DUPLICATE; return -1; }
             i++;
 

@@ -229,10 +229,17 @@ static int _lo2s_standard_metrics_cb(int val, const char *optarg, int remote) {
     return 0;
 }
 
-// callback executed when the lo2s-event option is set
+// callback executed when the lo2s-io option is set
 static int _lo2s_io = 0;
 static int _lo2s_io_cb(int val, const char *optarg, int remote) {
     _lo2s_io = 1;
+    return 0;
+}
+
+// callback executed when the lo2s-callstack option is set
+static int _lo2s_callstack = 0;
+static int _lo2s_callstack_cb(int val, const char *optarg, int remote) {
+    _lo2s_callstack = 1;
     return 0;
 }
 
@@ -241,49 +248,56 @@ struct spank_option all_spank_options[] = {
         // sets the arguments for the lo2s daemon, which will be passed to the lo2s process
         "lo2s", 
         "PATH",
-        "pass the path for the output of the lo2s monitoring process, the path has to exist and be writable by the user. If not given, no monitoring.",
+        "pass the path for the output of lo2s, the path has to exist and be writable by the user. If not given, no monitoring.",
         1, 0, _lo2s_path_cb
     },
     {
         // set the event of lo2s
         "lo2s-event",
         "EVENT",
-        "set the event for the lo2s monitoring process, use lo2s --list-events to see available events",
+        "set the event for lo2s, use lo2s --list-events to see available events",
         1, 0, _lo2s_event_cb
     },
     {
         // set the event rate of lo2s
         "lo2s-event-rate",
         "RATE",
-        "set the event rate for the lo2s monitoring process, use lo2s --list-events to see available events",
+        "set the event rate for lo2s, use lo2s --list-events to see available events",
         1, 0, _lo2s_event_rate_cb
     },
     {
         // set lo2s metrics
         "lo2s-metrics",
         "METRICS",
-        "set the metrics for the lo2s monitoring process, use lo2s --list-metrics to see available metrics",
+        "set the metrics for lo2s, use lo2s --list-metrics to see available metrics",
         1, 0, _lo2s_metrics_cb
     },
     {
         // set lo2s metrics
         "lo2s-metrics-frequency",
         "FREQUENCY_IN_HZ",
-        "set the frequency of the metrics for the lo2s monitoring process, use lo2s --list-metrics to see available metrics",
+        "set the frequency of the metrics for lo2s, use lo2s --list-metrics to see available metrics",
         1, 0, _lo2s_metrics_frequency_cb
     },
     {
         // set lo2s metrics
         "lo2s-standard-metrics",
         NULL,
-        "enables standard metrics for the lo2s monitoring process",
+        "enables standard metrics for lo2s.",
         0, 0, _lo2s_standard_metrics_cb
     },
     {
         // set lo2s metrics
         "lo2s-io",
         NULL,
-        "enables IO-monitoring for the lo2s monitoring process",
+        "enables IO-monitoring for lo2s.",
+        0, 0, _lo2s_io_cb
+    },
+    {
+        // set lo2s metrics
+        "lo2s-callstack",
+        NULL,
+        "enables callstack monitoring for lo2s.",
         0, 0, _lo2s_io_cb
     },
     SPANK_OPTIONS_TABLE_END
