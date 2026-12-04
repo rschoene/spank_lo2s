@@ -82,6 +82,10 @@ static char _lo2s_cfg_output_path_template[2048] = "/tmp/spank_lo2s_%d_path";
 #endif
 static int _lo2s_cfg_shutdown_timeout_ms = LO2S_SHUTDOWN_TIMEOUT_MS;
 
+#ifndef LO2S_MIN_EVENT_RATE
+#define LO2S_MIN_EVENT_RATE 11010113
+#endif
+
 #ifdef LO2S_DEBUG
 
 #ifndef LO2D_DEBUG_PATH
@@ -203,6 +207,9 @@ static int _lo2s_event_cb(int val, const char *optarg, int remote) {
 static int _lo2s_event_rate = 0;
 static int _lo2s_event_rate_cb(int val, const char *optarg, int remote) {
     _lo2s_event_rate = atoi(optarg);
+    if ( _lo2s_event_rate < LO2S_MIN_EVENT_RATE ) {
+        _lo2s_event_rate = LO2S_MIN_EVENT_RATE;
+    }
     return 0;
 }
 
